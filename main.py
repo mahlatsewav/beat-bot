@@ -1,4 +1,4 @@
-from fastapi import FastAPI, Request, Form, Response
+from fastapi import FastAPI, Request, Form, Response, BackgroundTasks
 from twilio.rest import Client
 from twilio.twiml.messaging_response import MessagingResponse
 import os
@@ -35,7 +35,7 @@ When analyzing audio:
 - Spectral Rolloff indicates where high frequencies drop off
 
 Give producers actionable insights about their audio. Keep responses concise for WhatsApp (2-3 sentences max).
-Be friendly and use producer slang when appropriate. Focus on the most important findings."""
+Maintain a professional and helpful tone. Avoid slang. Focus on the most important technical findings."""
 )
 
 # Store for simple conversation memory
@@ -207,20 +207,17 @@ async def webhook_verify():
     """Handle Twilio's GET request for webhook verification"""
     return {"status": "webhook is ready", "method": "GET"}
 
-@app.post("/webhook")
-async def whatsapp_webhook(
-    From: str = Form(...),
-    Body: str = Form(None),
-    NumMedia: int = Form(0),
-    MediaUrl0: str = Form(None),
-    MediaContentType0: str = Form(None),
-    MessageSid: str = Form(...)
+def process_and_reply(
+    From: str,
+    Body: str,
+    NumMedia: int,
+    MediaUrl0: str,
+    MediaContentType0: str,
+    MessageSid: str,
+    To: str
 ):
-    """
-    Handle incoming WhatsApp messages from Twilio
-    """
-    print(f"Received message from {From}: {Body}")
-    print(f"Media count: {NumMedia}")
+    """Background task to process audio and send reply"""
+    print(f"Background processing for {From}...")
     
     # Check if audio was sent
     audio_analysis = None
@@ -255,17 +252,42 @@ async def whatsapp_webhook(
         user_id=From
     )
     
-    print(f"Sending response: {response_text}")
+    print(f"Sending async response to {From}: {response_text}")
     
-    # Send response back
+    # Send response via Twilio API
+    send_whatsapp_message(to=From, message=response_text)
+
+@app.post("/webhook")
+async def whatsapp_webhook(
+    background_tasks: BackgroundTasks,
+    From: str = Form(...),
+    Body: str = Form(None),
+    NumMedia: int = Form(0),
+    MediaUrl0: str = Form(None),
+    MediaContentType0: str = Form(None),
+    MessageSid: str = Form(...),
+    To: str = Form(...)
+):
+    """
+    Handle incoming WhatsApp messages from Twilio
+    """
+    print(f"Received message from {From}. Dispatching background task.")
+    
+    # Add processing to background tasks
+    background_tasks.add_task(
+        process_and_reply,
+        From=From,
+        Body=Body,
+        NumMedia=NumMedia,
+        MediaUrl0=MediaUrl0,
+        MediaContentType0=MediaContentType0,
+        MessageSid=MessageSid,
+        To=To
+    )
+    
+    # Return immediate TwiML to avoid timeout
     resp = MessagingResponse()
-    resp.message(response_text)
-    
-    response_xml = str(resp)
-    print(f"TwiML response: {response_xml}")
-    
-    # Return with correct Content-Type for Twilio
-    return Response(content=response_xml, media_type="text/xml")
+    return Response(content=str(resp), media_type="text/xml")
 
 @app.get("/")
 async def root():
