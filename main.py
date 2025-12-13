@@ -5,6 +5,7 @@ import os
 from dotenv import load_dotenv
 import requests
 import librosa
+import soundfile
 import numpy as np
 from pathlib import Path
 import google.generativeai as genai
@@ -40,10 +41,37 @@ Be friendly and use producer slang when appropriate. Focus on the most important
 # Store for simple conversation memory
 conversations = {}
 
+def detect_key(y, sr):
+    """Detect musical key from audio"""
+    try:
+        # Chroma features
+        chroma = librosa.feature.chroma_cqt(y=y, sr=sr)
+        chroma_vals = np.sum(chroma, axis=1)
+        
+        # Key templates (Krumhansl-Schmuckler)
+        maj_template = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88]
+        min_template = [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17]
+        
+        maj_corrs = []
+        min_corrs = []
+        
+        for i in range(12):
+            maj_corrs.append(np.corrcoef(np.roll(maj_template, i), chroma_vals)[0, 1])
+            min_corrs.append(np.corrcoef(np.roll(min_template, i), chroma_vals)[0, 1])
+            
+        keys = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B']
+        
+        if max(maj_corrs) > max(min_corrs):
+            return keys[np.argmax(maj_corrs)] + " Major"
+        else:
+            return keys[np.argmax(min_corrs)] + " Minor"
+    except Exception as e:
+        print(f"Key detection error: {e}")
+        return "Unknown"
+
 def analyze_audio(audio_path: str) -> dict:
     """
     Analyze audio file and return features
-    TODO: Add your existing audio analysis code from wav-detector here
     """
     try:
         # Load audio file
@@ -53,16 +81,23 @@ def analyze_audio(audio_path: str) -> dict:
         tempo, _ = librosa.beat.beat_track(y=y, sr=sr)
         bpm = float(tempo)
         
-        # TODO: Add key detection (if you have this from your project)
-        # key = detect_key(y, sr)
+        # Key detection
+        key = detect_key(y, sr)
         
-        # TODO: Add RMS energy calculation
-        # rms = librosa.feature.rms(y=y)[0].mean()
+        # Spectral features
+        rms = float(np.mean(librosa.feature.rms(y=y)))
+        spec_cent = float(np.mean(librosa.feature.spectral_centroid(y=y, sr=sr)))
+        spec_bw = float(np.mean(librosa.feature.spectral_bandwidth(y=y, sr=sr)))
+        spec_roll = float(np.mean(librosa.feature.spectral_rolloff(y=y, sr=sr)))
         
         return {
             "bpm": round(bpm, 1),
+            "key": key,
             "duration": round(len(y) / sr, 2),
-            # Add more features as you build them
+            "rms_energy": round(rms, 4),
+            "spectral_centroid": round(spec_cent, 2),
+            "spectral_bandwidth": round(spec_bw, 2),
+            "spectral_rolloff": round(spec_roll, 2)
         }
     except Exception as e:
         print(f"Error analyzing audio: {e}")
@@ -80,17 +115,23 @@ def download_media(media_url: str, message_sid: str) -> str:
             )
         )
         
+        if response.status_code != 200:
+            print(f"Failed to download media: HTTP {response.status_code}")
+            return None
+        
         # Save to temp directory
         temp_dir = Path("temp_audio")
         temp_dir.mkdir(exist_ok=True)
         
-        file_path = temp_dir / f"{message_sid}.mp3"
+        # Save as .wav for better librosa compatibility
+        file_path = temp_dir / f"{message_sid}.wav"
         with open(file_path, "wb") as f:
             f.write(response.content)
         
+        print(f"✅ Downloaded audio to: {file_path}")
         return str(file_path)
     except Exception as e:
-        print(f"Error downloading media: {e}")
+        print(f"❌ Error downloading media: {e}")
         return None
 
 def get_ai_response(user_message: str, audio_analysis: dict = None, user_id: str = None) -> str:
@@ -114,6 +155,9 @@ def get_ai_response(user_message: str, audio_analysis: dict = None, user_id: str
 - Spectral Rolloff: {audio_analysis['spectral_rolloff']} Hz]
 """
         current_message = f"{user_message}\n{audio_info}"
+    elif audio_analysis and "error" in audio_analysis:
+        # Audio analysis failed
+        current_message = f"{user_message}\n\n[Note: Audio analysis failed - {audio_analysis['error']}]"
     else:
         current_message = user_message
     
@@ -192,15 +236,17 @@ async def whatsapp_webhook(
             
             # Create message about audio
             if "error" not in audio_analysis:
-                Body = f"[User sent audio file]"
+                Body = f"[User sent audio file - successfully analyzed]"
             else:
                 Body = "[User sent audio but analysis failed]"
             
             # Clean up temp file
             try:
                 os.remove(audio_path)
-            except:
-                pass
+            except Exception as cleanup_error:
+                print(f"Warning: Could not clean up temp file: {cleanup_error}")
+        else:
+            Body = "[User sent audio but download failed]"
     
     # Get AI response
     response_text = get_ai_response(
